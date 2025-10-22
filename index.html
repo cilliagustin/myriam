@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>Comparar Excels y Generar Tercero</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- Bootstrap -->
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <style>
+    body { background: #f7f7f7; }
+    .card { border-radius: 14px; }
+    .footer-note { font-size: .9rem; color: #666; }
+    .spinner { display: none; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="container py-5">
+    <div class="row justify-content-center">
+      <div class="col-lg-8">
+        <div class="card shadow-sm">
+          <div class="card-body p-4">
+            <h1 class="h3 mb-3">Generar Excel (Viejo vs Nuevo)</h1>
+            <p class="mb-4">Subí los dos archivos. Todo el procesamiento ocurre en tu navegador.</p>
+
+            <div class="mb-3">
+              <label for="excelViejo" class="form-label">Excel Viejo</label>
+              <input type="file" id="excelViejo" class="form-control" accept=".xlsx,.xlsm" />
+              <div class="form-text">Debe tener varias pestañas con los encabezados estándar.</div>
+            </div>
+
+            <div class="mb-4">
+              <label for="excelNuevo" class="form-label">Excel Nuevo</label>
+              <input type="file" id="excelNuevo" class="form-control" accept=".xlsx,.xlsm" />
+              <div class="form-text">Misma estructura que el viejo pero con una pestaña nueva y la columna “diferencia”.</div>
+            </div>
+
+            <button id="btnProcesar" class="btn btn-primary">
+              Procesar y descargar resultado
+            </button>
+
+            <div id="estado" class="mt-3"></div>
+            <div class="spinner mt-3" id="spinner">
+              <div class="d-flex align-items-center">
+                <div class="spinner-border me-2" role="status" aria-hidden="true"></div>
+                <strong>Procesando archivos…</strong>
+              </div>
+            </div>
+
+            <hr class="my-4" />
+            <p class="footer-note">
+              Reglas: eliminar la columna <em>diferencia</em> en el Nuevo, copiar comentarios del Viejo por <strong>pedido</strong> a las pestañas comunes, propagar comentarios a pestañas nuevas y resaltar en rojo las filas que reciban comentario.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ExcelJS y FileSaver -->
+  <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/file-saver@2.0.5/dist/FileSaver.min.js"></script>
+  <!-- Bootstrap JS (opcional para algunos componentes) -->
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+
+  <script>
+const btn = document.getElementById('btnProcesar');
+const inputViejo = document.getElementById('excelViejo');
+const inputNuevo = document.getElementById('excelNuevo');
+const estado = document.getElementById('estado');
+const spinner = document.getElementById('spinner');
+
+const DIFERENCIA_HEADER = "diferencia";
+const COMENTARIOS_HEADER = "Comentarios";
+
+btn.addEventListener('click', async () => {
+  clearStatus();
+  const fileViejo = inputViejo.files[0];
+  const fileNuevo = inputNuevo.files[0];
+  if (!fileViejo || !fileNuevo) {
+    setStatus('Por favor seleccioná ambos archivos.', 'danger');
+    return;
+  }
+
+  try {
+    spinner.style.display = 'block';
+    setStatus('Leyendo archivos…', 'info');
+
+    const [wbViejo, wbNuevo] = await Promise.all([
+      readWorkbook(fileViejo),
+      readWorkbook(fileNuevo)
+    ]);
+
+    console.log("✅ Archivos leídos:");
+    console.log("Viejo:", wbViejo.worksheets.map(ws => ws.name));
+    console.log("Nuevo:", wbNuevo.worksheets.map(ws => ws.name));
+
+    setStatus('Eliminando columna “diferencia”…', 'info');
+    removeDiferenciaInAll(wbNuevo);
+
+    const oldSheetNames = wbViejo.worksheets.map(ws => ws.name);
+    const newSheetNames = wbNuevo.worksheets.map(ws => ws.name);
+    const rollingComments = new Map();
+
+    for (const sheetName of newSheetNames) {
+      const newSheet = wbNuevo.getWorksheet(sheetName);
+      console.log(`\n🧾 Procesando hoja: ${sheetName}`);
+      const idxComentariosNew = ensureComentariosColumn(newSheet);
+      console.log(`Índice columna COMENTARIOS en nuevo: ${idxComentariosNew}`);
+
+      if (oldSheetNames.includes(sheetName)) {
+        const oldSheet = wbViejo.getWorksheet(sheetName);
+        const idxComentariosOld = getOrGuessComentariosColumn(oldSheet);
+        console.log(`Índice columna COMENTARIOS en viejo: ${idxComentariosOld}`);
+        const pedidoToComment = buildPedidoToCommentMap(oldSheet, idxComentariosOld);
+        console.log("Comentarios encontrados en viejo:", pedidoToComment);
+
+        for (const [pedido, comentario] of pedidoToComment.entries()) {
+          rollingComments.set(pedido, comentario);
+        }
+
+        applyCommentsToSheetByPedido(newSheet, idxComentariosNew, pedidoToComment);
+      } else {
+        console.log("Hoja nueva. Aplicando comentarios acumulados:", rollingComments);
+        applyCommentsToSheetByPedido(newSheet, idxComentariosNew, rollingComments);
+      }
+    }
+
+    setStatus('Generando archivo de salida…', 'info');
+    const outBuffer = await wbNuevo.xlsx.writeBuffer();
+    const blob = new Blob([outBuffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    saveAs(blob, 'Resultado.xlsx');
+    setStatus('Listo. Se descargó “Resultado.xlsx”.', 'success');
+  } catch (err) {
+    console.error(err);
+    setStatus('Error: ' + err.message, 'danger');
+  } finally {
+    spinner.style.display = 'none';
+  }
+});
+
+// === Funciones auxiliares ===
+
+async function readWorkbook(file) {
+  const arrayBuffer = await file.arrayBuffer();
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(arrayBuffer);
+  return wb;
+}
+
+// 🔧 Remove “diferencia” and trim empty trailing columns
+function removeDiferenciaInAll(workbook) {
+  for (const ws of workbook.worksheets) {
+    const headerRow = ws.getRow(1);
+    const headers = getHeaderArray(headerRow);
+    const idx = headers.findIndex(h => normalize(h) === DIFERENCIA_HEADER);
+    if (idx >= 0) {
+      console.log(`Eliminando DIFERENCIA en hoja ${ws.name} (col ${idx+1})`);
+      ws.spliceColumns(idx + 1, 1);
+    }
+
+    // remove trailing empty columns (headers that are "" or undefined)
+    let lastHeaderIndex = ws.getRow(1).cellCount;
+    while (lastHeaderIndex > 0) {
+      const val = normalize(getCellValueTrimmed(ws.getRow(1).getCell(lastHeaderIndex)));
+      if (val === "") {
+        ws.spliceColumns(lastHeaderIndex, 1);
+      } else break;
+      lastHeaderIndex--;
+    }
+  }
+}
+
+function buildPedidoToCommentMap(sheet, idxComentarios) {
+  const map = new Map();
+  const idxPedido = findColumnIndexByHeader(sheet, "pedido");
+  if (!idxPedido) return map;
+  for (let r = 2; r <= sheet.rowCount; r++) {
+    const row = sheet.getRow(r);
+    const pedido = getCellValueTrimmed(row.getCell(idxPedido));
+    const comentario = idxComentarios ? getCellValueTrimmed(row.getCell(idxComentarios)) : "";
+    if (pedido && comentario) map.set(pedido, comentario);
+  }
+  return map;
+}
+
+// ✅ Only highlight rows whose comentario cell actually has a value
+function applyCommentsToSheetByPedido(sheet, idxComentarios, pedidoToComment) {
+  if (!sheet || !sheet.rowCount) return;
+
+  const idxPedido = findColumnIndexByHeader(sheet, "pedido");
+  if (!idxPedido) return;
+
+  console.log(`Aplicando comentarios. ColPedido=${idxPedido}, ColComentarios=${idxComentarios}`);
+
+  let count = 0;
+  for (let r = 2; r <= sheet.rowCount; r++) {
+    const row = sheet.getRow(r);
+    const pedido = getCellValueTrimmed(row.getCell(idxPedido));
+    if (!pedido) continue;
+
+    // ✅ remove any inherited fills for all cells first
+    row.eachCell({ includeEmpty: true }, (cell) => {
+      cell.fill = null;
+    });
+
+    if (pedidoToComment.has(pedido)) {
+      const comentario = pedidoToComment.get(pedido);
+      if (comentario && comentario.trim() !== "") {
+        const commentCell = row.getCell(idxComentarios);
+        commentCell.value = comentario.trim();
+        commentCell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: 'FFFFC7CE' }
+        };
+        count++;
+      }
+    }
+  }
+  console.log(`→ ${count} celdas de comentario realmente resaltadas`);
+}
+
+// ✅ Insert “Comentarios” cleanly, avoiding phantom blank columns
+function ensureComentariosColumn(sheet) {
+  const idx = findColumnIndexByHeader(sheet, COMENTARIOS_HEADER);
+  if (idx) return idx;
+
+  const headerRow = sheet.getRow(1);
+  const headers = getHeaderArray(headerRow).filter(h => h !== "");
+  const insertAt = headers.length + 1;
+  sheet.spliceColumns(insertAt, 0, [COMENTARIOS_HEADER]);
+  return insertAt;
+}
+
+function getOrGuessComentariosColumn(sheet) {
+  const idx = findColumnIndexByHeader(sheet, COMENTARIOS_HEADER);
+  return idx || 0;
+}
+
+function getHeaderArray(headerRow) {
+  const out = [];
+  for (let c = 1; c <= headerRow.cellCount; c++) {
+    out.push(normalize(getCellValueTrimmed(headerRow.getCell(c))));
+  }
+  return out;
+}
+
+function findColumnIndexByHeader(sheet, headerName) {
+  const headerRow = sheet.getRow(1);
+  for (let c = 1; c <= headerRow.cellCount; c++) {
+    const val = normalize(getCellValueTrimmed(headerRow.getCell(c)));
+    if (val === normalize(headerName)) return c;
+  }
+  return 0;
+}
+
+function getCellValueTrimmed(cell) {
+  const v = cell && cell.value != null ? cell.value : "";
+  if (typeof v === 'object' && v.text) return String(v.text).trim();
+  return String(v).trim();
+}
+
+function normalize(s) {
+  return String(s || "").trim().toLowerCase();
+}
+
+function setStatus(msg, type='info') {
+  estado.innerHTML = `<div class="alert alert-${type} mb-0">${escapeHtml(msg)}</div>`;
+}
+function clearStatus() { estado.innerHTML = ''; }
+function escapeHtml(str) {
+  return String(str)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+</script>
+
+
+
+</body>
+</html>
